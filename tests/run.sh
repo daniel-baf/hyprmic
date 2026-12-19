@@ -109,7 +109,7 @@ setup() {
     export HYPRMIC_DATA_DIR="$T/data/presets"
     export HYPRMIC_PRESET="Alpha"
     export HYPRMIC_START_TIMEOUT=1
-    unset HYPRMIC_SIGNAL HYPRMIC_NOTIFY HYPRMIC_SOURCE
+    unset HYPRMIC_SIGNAL HYPRMIC_NOTIFY HYPRMIC_SOURCE HYPRMIC_MENU HYPRMIC_LAUNCHERS
     PRESETS="$XDG_DATA_HOME/easyeffects/input"
     mkdir -p "$PRESETS"
     cp "$T/data/presets/"*.json "$PRESETS/"
@@ -334,6 +334,95 @@ test_config_file_sets_default_preset() {
     assert_eq "$(cat "$STATE/preset")" Beta "preset from config file"
 }
 
+# menu_picks <pattern>...: the fake launcher picks, on its Nth call, the
+# first line matching the Nth pattern (grep -E); with no pattern it cancels.
+menu_picks() {
+    {
+        echo '#!/usr/bin/env bash'
+        echo "n=\$(cat '$STATE/menu-count' 2>/dev/null || echo 0); echo \$((n+1)) > '$STATE/menu-count'"
+        echo "echo \"\$@\" >> '$STATE/menu-args'"
+        echo 'items="$(cat)"; printf "%s\n" "$items" >> "'"$STATE"'/menu-items"'
+        echo 'case "$n" in'
+        local i=0 pat
+        for pat in "$@"; do
+            echo "  $i) printf '%s\n' \"\$items\" | grep -m1 -E -- '$pat' ;;"
+            i=$((i + 1))
+        done
+        echo '  *) exit 1 ;;'
+        echo 'esac'
+    } >"$T/bin/fake-menu"
+    chmod +x "$T/bin/fake-menu"
+    export HYPRMIC_MENU="$T/bin/fake-menu"
+}
+
+test_menu_toggles_processing() {
+    menu_picks 'Processing'
+    run menu
+    assert_eq "$RC" 0 "exit code"
+    assert_eq "$(cat "$STATE/bypass")" 1 "bypass state"
+    assert_contains "$(cat "$STATE/menu-items")" "Processing: on" "menu shows state"
+}
+
+test_menu_changes_preset() {
+    menu_picks 'Preset' '^Beta$'
+    run menu
+    assert_eq "$RC" 0 "exit code"
+    assert_eq "$(cat "$STATE/preset")" Beta "loaded preset"
+}
+
+test_menu_sets_gain() {
+    menu_picks 'Gain' '^70%$'
+    run menu
+    assert_eq "$(cat "$STATE/volume")" 70 "volume"
+}
+
+test_menu_mutes() {
+    menu_picks 'mute'
+    run menu
+    assert_eq "$(cat "$STATE/mute")" yes "mute state"
+}
+
+test_menu_toggles_monitoring() {
+    menu_picks 'Hearing yourself'
+    run menu
+    assert_eq "$(cat "$STATE/monitor")" 1 "monitor state"
+}
+
+test_menu_cancel_changes_nothing() {
+    menu_picks
+    run menu
+    assert_eq "$RC" 0 "exit code"
+    assert_eq "$(cat "$STATE/bypass")" 2 "bypass state"
+    assert_not_contains "$(cat "$STATE/ee.log")" "-l" "no preset loaded"
+    assert_eq "$(cat "$STATE/pkill.log")" "" "waybar not signalled"
+}
+
+test_menu_offers_start_when_offline() {
+    rm -f "$STATE/running"
+    menu_picks 'Start EasyEffects'
+    run menu
+    assert_eq "$RC" 0 "exit code"
+    assert_contains "$(cat "$STATE/ee.log")" "--service-mode" "service started"
+}
+
+test_menu_uses_the_first_installed_launcher() {
+    unset HYPRMIC_MENU
+    export HYPRMIC_LAUNCHERS="no-such-launcher rofi wofi"
+    printf '#!/usr/bin/env bash\necho "$@" > "%s/rofi-args"\ncat > /dev/null\n' "$STATE" >"$T/bin/rofi"
+    chmod +x "$T/bin/rofi"
+    run menu
+    assert_eq "$RC" 0 "exit code"
+    assert_eq "$(cat "$STATE/rofi-args")" "-dmenu -i -p Microphone" "rofi arguments"
+}
+
+test_menu_without_a_launcher_fails() {
+    unset HYPRMIC_MENU
+    export HYPRMIC_LAUNCHERS="no-such-launcher"
+    run menu
+    assert_eq "$RC" 1 "exit code"
+    assert_contains "$ERR" "no menu launcher found" "stderr"
+}
+
 test_unknown_command_prints_usage() {
     run frobnicate
     assert_eq "$RC" 2 "exit code"
@@ -346,6 +435,7 @@ test_help() {
     assert_eq "$RC" 0 "exit code"
     assert_contains "$OUT" "Usage: hyprmic"
     assert_contains "$OUT" "preset [list|next|NAME]"
+    assert_contains "$OUT" "menu"
 }
 
 # --------------------------------------------------------------------------

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hyprmic
+GenericName=Microphone
+Comment=Microphone processing: on/off, presets, mute, gain and monitoring (EasyEffects)
+Exec=hyprmic menu
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;Settings;
+Keywords=Mic;EasyEffects;Noise;Voice;Preset;Mute;Gain;Hyprland;

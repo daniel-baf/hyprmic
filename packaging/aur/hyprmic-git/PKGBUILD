@@ -1,6 +1,6 @@
 # Maintainer: daniel-baf
 pkgname=hyprmic-git
-pkgver=0.1.0
+pkgver=0.1.0.r1.gf5a4e62
 pkgrel=1
 pkgdesc='Microphone processing control for Hyprland on top of EasyEffects (CLI, Waybar module, presets)'
 arch=('any')

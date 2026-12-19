@@ -11,6 +11,8 @@ desktop face:
 - **Toggle processing** on/off to compare with the raw mic, **cycle presets**, **mute**, **change the mic gain**, **hear yourself**.
 - **Waybar module** with JSON status (`on`, `bypass`, `muted`, `offline` classes) refreshed instantly by signal.
 - **Notifications** (swaync, mako, dunst... anything libnotify) that replace each other instead of piling up.
+- **A menu** (`hyprmic menu`, also "Hyprmic" in rofi, wofi, walker or fuzzel) with every action, for when you
+  don't remember the key bindings.
 - A tuned **"Yeti Nano - Broadcast"** preset as a starting point; it works with any USB microphone.
 
 It is a small Bash script: no daemon of its own, nothing running at idle besides EasyEffects.
@@ -41,6 +43,7 @@ hyprmic preset [list|next|NAME]    show, cycle or load an input preset
 hyprmic mute                       toggle mute on the physical microphone
 hyprmic gain [+N|-N|N]             show or set the microphone gain in % (0-100)
 hyprmic monitor                    toggle hearing yourself (use headphones)
+hyprmic menu                       all of the above from a launcher menu
 hyprmic status [--waybar]          print the state, or JSON for Waybar
 hyprmic install-presets [--force]  copy bundled presets (--force overwrites your edits)
 ```
@@ -98,6 +101,8 @@ Environment variables, or the same names in `~/.config/hyprmic/config` (a shell 
 | `HYPRMIC_SOURCE` | default source          | PipeWire/PulseAudio source for `mute` and `gain` |
 | `HYPRMIC_SIGNAL` | `11`                    | Waybar refresh signal (`RTMIN+N`)               |
 | `HYPRMIC_NOTIFY` | `1`                     | `0` disables notifications                      |
+| `HYPRMIC_LAUNCHERS` | `walker rofi wofi fuzzel` | launchers `menu` tries, first installed wins |
+| `HYPRMIC_MENU`   | —                       | full launcher command instead, prompt appended (`"rofi -dmenu -i -p"`) |
 
 ```sh
 # ~/.config/hyprmic/config

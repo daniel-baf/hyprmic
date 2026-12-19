@@ -52,6 +52,8 @@ Commands:
   mute                       toggle mute on the physical microphone
   gain [+N|-N|N]             show or set the microphone gain in % (0-100)
   monitor                    toggle hearing yourself (use headphones)
+  menu                       all of the above from a launcher menu
+                             (walker, rofi, wofi or fuzzel)
   status [--waybar]          print the state, or JSON for a Waybar module
   install-presets [--force]  copy bundled presets to EasyEffects
                              (--force overwrites your edited copies)
@@ -63,10 +65,25 @@ Configuration (environment or ~/.config/hyprmic/config):
                    (default: the default source)
   HYPRMIC_SIGNAL   Waybar RTMIN+N refresh signal  (default: 11)
   HYPRMIC_NOTIFY   1 to send notifications, 0 to stay quiet  (default: 1)
+  HYPRMIC_LAUNCHERS  launchers tried by 'menu', in order
+                     (default: walker rofi wofi fuzzel)
+  HYPRMIC_MENU     full launcher command instead, prompt appended
+                   (e.g. "rofi -dmenu -i -p")
 EOF
 }
 
 die() { echo "hyprmic: $*" >&2; exit "${2:-1}"; }
+
+# Nerd Font icons for the menu, by code point: pasted as characters they get
+# lost in some editors and pipes.
+ICON_MIC=$'\U000F036C'      # nf-md-microphone
+ICON_MIC_RAW=$'\U000F036E'  # nf-md-microphone_outline
+ICON_MUTE=$'\U000F036D'     # nf-md-microphone_off
+ICON_PRESET=$'\U000F062E'   # nf-md-tune
+ICON_MONITOR=$'\U000F02CB'  # nf-md-headphones
+ICON_GAIN=$'\U000F057E'     # nf-md-volume_high
+ICON_TUNE=$'\U000F0493'     # nf-md-cog
+ICON_START=$'\U000F040A'    # nf-md-play
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -234,6 +251,88 @@ cmd_monitor() {
     if monitoring_on; then changed "Mic monitoring on" "Use headphones"; else changed "Mic monitoring off"; fi
 }
 
+# ---------------------------------------------------------------------------
+# Menu (dmenu-style launcher: walker, rofi, wofi or fuzzel)
+# ---------------------------------------------------------------------------
+# Prints the launcher command, without the prompt: $HYPRMIC_MENU, or the first
+# installed one of $HYPRMIC_LAUNCHERS.
+launcher_cmd() {
+    local l
+    if [ -n "${HYPRMIC_MENU-}" ]; then
+        echo "$HYPRMIC_MENU"
+        return 0
+    fi
+    for l in ${HYPRMIC_LAUNCHERS:-walker rofi wofi fuzzel}; do
+        command -v "$l" >/dev/null 2>&1 || continue
+        case "$l" in
+            walker) echo "walker --dmenu -p" ;;
+            rofi) echo "rofi -dmenu -i -p" ;;
+            wofi) echo "wofi --dmenu -i -p" ;;
+            fuzzel) echo "fuzzel --dmenu -p" ;;
+            *) continue ;;
+        esac
+        return 0
+    done
+    return 1
+}
+
+pick() {  # pick <prompt> <item>...: prints the chosen item, empty if cancelled
+    local prompt="$1" cmd
+    shift
+    cmd="$(launcher_cmd)" ||
+        die "no menu launcher found (install walker, rofi, wofi or fuzzel, or set HYPRMIC_MENU)"
+    # shellcheck disable=SC2086  # the command is meant to be split into words
+    printf '%s\n' "$@" | $cmd "$prompt" 2>/dev/null || true
+}
+
+cmd_menu() {
+    local i_proc i_preset i_mute i_mon i_gain i_open choice preset gain p
+    local -a presets
+    launcher_cmd >/dev/null ||
+        die "no menu launcher found (install walker, rofi, wofi or fuzzel, or set HYPRMIC_MENU)"
+
+    if ! ee_running; then
+        choice="$(pick "Microphone" "$ICON_START  Start EasyEffects (mic processing is off)")"
+        [ -n "$choice" ] && cmd_start
+        return 0
+    fi
+
+    preset="$(current_preset)"
+    gain="$(gain_value)"
+    if processing_on; then
+        i_proc="$ICON_MIC  Processing: on  →  turn off (raw mic)"
+    else
+        i_proc="$ICON_MIC_RAW  Processing: off  →  turn on"
+    fi
+    i_preset="$ICON_PRESET  Preset: ${preset:--}  →  change"
+    if is_muted; then i_mute="$ICON_MUTE  Muted  →  unmute"; else i_mute="$ICON_MUTE  Live  →  mute"; fi
+    if monitoring_on; then
+        i_mon="$ICON_MONITOR  Hearing yourself: on  →  turn off"
+    else
+        i_mon="$ICON_MONITOR  Hearing yourself: off  →  turn on (use headphones)"
+    fi
+    i_gain="$ICON_GAIN  Gain: ${gain:-?}%  →  change"
+    i_open="$ICON_TUNE  Open EasyEffects (tune the preset)"
+
+    choice="$(pick "Microphone" "$i_proc" "$i_preset" "$i_mute" "$i_mon" "$i_gain" "$i_open")"
+    case "$choice" in
+        "") ;;
+        "$i_proc") cmd_set_processing toggle ;;
+        "$i_preset")
+            mapfile -t presets < <(list_presets)
+            [ "${#presets[@]}" -gt 0 ] || die "no input presets in $PRESET_DIR"
+            p="$(pick "Preset" "${presets[@]}")"
+            [ -n "$p" ] && cmd_preset "$p" ;;
+        "$i_mute") cmd_mute ;;
+        "$i_mon") cmd_monitor ;;
+        "$i_gain")
+            p="$(pick "Gain" 60% 70% 85% 100%)"
+            [ -n "$p" ] && cmd_gain "${p%\%}" ;;
+        "$i_open") setsid -f easyeffects >/dev/null 2>&1 ;;
+    esac
+    return 0
+}
+
 cmd_status() {
     local waybar=0 running=0 on=0 muted=0 monitor=0 preset="" gain src state icon tooltip
     [ "${1-}" = "--waybar" ] && waybar=1
@@ -291,6 +390,7 @@ case "$cmd" in
     mute) cmd_mute ;;
     gain) cmd_gain "$@" ;;
     monitor) cmd_monitor ;;
+    menu) cmd_menu ;;
     status) cmd_status "$@" ;;
     install-presets) cmd_install_presets "$@" ;;
     help|-h|--help) usage ;;
