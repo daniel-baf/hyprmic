@@ -1,0 +1,299 @@
+#!/usr/bin/env bash
+# hyprmic - microphone processing control for Hyprland, on top of EasyEffects.
+#
+# EasyEffects does the audio work (high-pass, noise reduction, gate, de-esser,
+# compressor, EQ, limiter). hyprmic gives it a desktop face: start it with the
+# session, toggle processing, switch presets, mute and change the mic gain from
+# key bindings, a Waybar module and swaync/libnotify notifications.
+#
+# https://github.com/daniel-baf/hyprmic  -  MIT License
+set -u
+
+VERSION="0.1.0"
+
+# ---------------------------------------------------------------------------
+# Configuration: environment > ~/.config/hyprmic/config > defaults
+# ---------------------------------------------------------------------------
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/hyprmic/config"
+_env_preset="${HYPRMIC_PRESET-}"
+_env_signal="${HYPRMIC_SIGNAL-}"
+_env_notify="${HYPRMIC_NOTIFY-}"
+_env_source="${HYPRMIC_SOURCE-}"
+# shellcheck source=/dev/null
+[ -r "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+PRESET="${_env_preset:-${HYPRMIC_PRESET:-Yeti Nano - Broadcast}}"
+SIGNAL="${_env_signal:-${HYPRMIC_SIGNAL:-11}}"
+NOTIFY="${_env_notify:-${HYPRMIC_NOTIFY:-1}}"
+SOURCE="${_env_source:-${HYPRMIC_SOURCE:-}}"
+START_TIMEOUT="${HYPRMIC_START_TIMEOUT:-10}"
+
+PRESET_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/easyeffects/input"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [ -n "${HYPRMIC_DATA_DIR-}" ]; then
+    DATA_DIR="$HYPRMIC_DATA_DIR"
+elif [ -d "$SCRIPT_DIR/presets" ]; then
+    DATA_DIR="$SCRIPT_DIR/presets"          # running from a checkout
+else
+    DATA_DIR="/usr/share/hyprmic/presets"   # installed package
+fi
+
+usage() {
+    cat <<EOF
+Usage: hyprmic <command> [args]
+
+Microphone processing for Hyprland, powered by EasyEffects.
+
+Commands:
+  start                      install missing presets, start EasyEffects in
+                             service mode and load the default preset
+  stop                       quit EasyEffects
+  toggle | on | off          turn processing on/off (EasyEffects global bypass)
+  preset [list|next|NAME]    show, cycle or load an input preset
+  mute                       toggle mute on the physical microphone
+  gain [+N|-N|N]             show or set the microphone gain in % (0-100)
+  monitor                    toggle hearing yourself (use headphones)
+  status [--waybar]          print the state, or JSON for a Waybar module
+  install-presets [--force]  copy bundled presets to EasyEffects
+                             (--force overwrites your edited copies)
+  help | version
+
+Configuration (environment or ~/.config/hyprmic/config):
+  HYPRMIC_PRESET   preset loaded by 'start'  (default: Yeti Nano - Broadcast)
+  HYPRMIC_SOURCE   PulseAudio/PipeWire source for mute and gain
+                   (default: the default source)
+  HYPRMIC_SIGNAL   Waybar RTMIN+N refresh signal  (default: 11)
+  HYPRMIC_NOTIFY   1 to send notifications, 0 to stay quiet  (default: 1)
+EOF
+}
+
+die() { echo "hyprmic: $*" >&2; exit "${2:-1}"; }
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+ee_running() { pgrep -x easyeffects >/dev/null 2>&1; }
+
+require_ee() { ee_running || die "EasyEffects is not running (run: hyprmic start)"; }
+
+source_name() {
+    if [ -n "$SOURCE" ]; then echo "$SOURCE"; else pactl get-default-source; fi
+}
+
+processing_on() { [ "$(easyeffects -b 3 2>/dev/null)" = 2 ]; }
+
+current_preset() { easyeffects -a input 2>/dev/null; }
+
+gain_value() {
+    pactl get-source-volume "$(source_name)" 2>/dev/null | grep -o '[0-9]\+%' | head -1 | tr -d '%'
+}
+
+is_muted() { pactl get-source-mute "$(source_name)" 2>/dev/null | grep -q 'yes'; }
+
+monitoring_on() { [ "$(easyeffects --microphone-monitoring 3 2>/dev/null)" = 1 ]; }
+
+list_presets() {
+    local f
+    [ -d "$PRESET_DIR" ] || return 0
+    for f in "$PRESET_DIR"/*.json; do
+        [ -e "$f" ] || continue
+        f="${f##*/}"
+        echo "${f%.json}"
+    done | LC_ALL=C sort
+}
+
+refresh_waybar() { pkill "-RTMIN+$SIGNAL" waybar >/dev/null 2>&1 || true; }
+
+notify() {
+    [ "$NOTIFY" = 1 ] || return 0
+    command -v notify-send >/dev/null 2>&1 || return 0
+    notify-send -a hyprmic -i audio-input-microphone \
+        -h string:x-canonical-private-synchronous:hyprmic "$@" >/dev/null 2>&1 || true
+}
+
+changed() {  # changed <title> [body]
+    refresh_waybar
+    notify "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+cmd_install_presets() {
+    local force=0 f dest copied=0
+    [ "${1-}" = "--force" ] && force=1
+    [ -d "$DATA_DIR" ] || die "bundled presets not found in $DATA_DIR"
+    mkdir -p "$PRESET_DIR"
+    for f in "$DATA_DIR"/*.json; do
+        [ -e "$f" ] || continue
+        dest="$PRESET_DIR/${f##*/}"
+        if [ "$force" = 1 ] || [ ! -e "$dest" ]; then
+            cp "$f" "$dest"
+            copied=$((copied + 1))
+        fi
+    done
+    echo "hyprmic: $copied preset(s) installed in $PRESET_DIR"
+}
+
+cmd_start() {
+    local i steps
+    cmd_install_presets >/dev/null
+    if ! ee_running; then
+        setsid -f easyeffects --service-mode >/dev/null 2>&1
+        # Wait until EasyEffects has created its virtual source before talking
+        # to it; a CLI call too early would start a second instance.
+        steps=$((START_TIMEOUT * 4))
+        for ((i = 0; i < steps; i++)); do
+            pactl list sources short 2>/dev/null | grep -q easyeffects_source && break
+            sleep 0.25
+        done
+        ee_running || die "EasyEffects did not start"
+    fi
+    if list_presets | grep -qxF "$PRESET"; then
+        easyeffects -l "$PRESET" >/dev/null 2>&1
+    else
+        echo "hyprmic: preset '$PRESET' not found, keeping the current one" >&2
+    fi
+    refresh_waybar
+}
+
+cmd_stop() {
+    ee_running && easyeffects -q >/dev/null 2>&1
+    refresh_waybar
+}
+
+cmd_set_processing() {  # on | off | toggle
+    require_ee
+    case "$1" in
+        on) easyeffects -b 2 >/dev/null ;;
+        off) easyeffects -b 1 >/dev/null ;;
+        toggle) easyeffects --bypass-toggle >/dev/null ;;
+    esac
+    if processing_on; then
+        changed "Mic processing on" "$(current_preset)"
+    else
+        changed "Mic processing off" "Raw microphone"
+    fi
+}
+
+cmd_preset() {
+    local arg="${1-}" presets current next
+    case "$arg" in
+        "")
+            require_ee
+            current_preset ;;
+        list)
+            current="$(ee_running && current_preset)"
+            list_presets | while IFS= read -r p; do
+                if [ "$p" = "$current" ]; then echo "* $p"; else echo "  $p"; fi
+            done ;;
+        next)
+            require_ee
+            presets="$(list_presets)"
+            [ -n "$presets" ] || die "no input presets in $PRESET_DIR"
+            current="$(current_preset)"
+            next="$(printf '%s\n' "$presets" | awk -v cur="$current" '
+                NR == 1 { first = $0 }
+                found { print; done = 1; exit }
+                $0 == cur { found = 1 }
+                END { if (!done) print first }')"
+            easyeffects -l "$next" >/dev/null
+            changed "Mic preset" "$next" ;;
+        *)
+            require_ee
+            list_presets | grep -qxF "$arg" || die "unknown preset: $arg (see: hyprmic preset list)"
+            easyeffects -l "$arg" >/dev/null
+            changed "Mic preset" "$arg" ;;
+    esac
+}
+
+cmd_mute() {
+    pactl set-source-mute "$(source_name)" toggle
+    if is_muted; then changed "Mic muted"; else changed "Mic live"; fi
+}
+
+cmd_gain() {
+    local arg="${1-}" cur new
+    cur="$(gain_value)"
+    [ -n "$cur" ] || die "could not read the gain of $(source_name)"
+    case "$arg" in
+        "") echo "${cur}%"; return 0 ;;
+        +[0-9]*) [[ "$arg" =~ ^\+[0-9]+$ ]] || die "invalid gain: $arg" 2; new=$((cur + 10#${arg#+})) ;;
+        -[0-9]*) [[ "$arg" =~ ^-[0-9]+$ ]] || die "invalid gain: $arg" 2; new=$((cur - 10#${arg#-})) ;;
+        [0-9]*) [[ "$arg" =~ ^[0-9]+$ ]] || die "invalid gain: $arg" 2; new=$((10#$arg)) ;;
+        *) die "invalid gain: $arg (use +N, -N or N)" 2 ;;
+    esac
+    ((new > 100)) && new=100
+    ((new < 0)) && new=0
+    pactl set-source-volume "$(source_name)" "${new}%"
+    changed "Mic gain ${new}%"
+}
+
+cmd_monitor() {
+    require_ee
+    easyeffects --microphone-monitoring-toggle >/dev/null
+    if monitoring_on; then changed "Mic monitoring on" "Use headphones"; else changed "Mic monitoring off"; fi
+}
+
+cmd_status() {
+    local waybar=0 running=0 on=0 muted=0 monitor=0 preset="" gain src state icon tooltip
+    [ "${1-}" = "--waybar" ] && waybar=1
+    src="$(source_name 2>/dev/null)"
+    gain="$(gain_value)"
+    is_muted && muted=1
+    if ee_running; then
+        running=1
+        processing_on && on=1
+        preset="$(current_preset)"
+        monitoring_on && monitor=1
+    fi
+
+    if [ "$waybar" = 0 ]; then
+        echo "easyeffects: $([ "$running" = 1 ] && echo running || echo stopped)"
+        echo "processing: $([ "$on" = 1 ] && echo on || echo off)"
+        echo "preset: ${preset:--}"
+        echo "source: ${src:--}"
+        echo "gain: ${gain:-?}%"
+        echo "muted: $([ "$muted" = 1 ] && echo yes || echo no)"
+        echo "monitoring: $([ "$monitor" = 1 ] && echo on || echo off)"
+        return 0
+    fi
+
+    if [ "$muted" = 1 ]; then state=muted icon="󰍭"
+    elif [ "$running" = 0 ]; then state=offline icon="󰍮"
+    elif [ "$on" = 1 ]; then state=on icon="󰍬"
+    else state=bypass icon="󰍮"
+    fi
+    if [ "$running" = 1 ]; then
+        tooltip="Processing: $([ "$on" = 1 ] && echo on || echo off)
+Preset: ${preset:--}
+Gain: ${gain:-?}%$([ "$muted" = 1 ] && printf '\nMuted')$([ "$monitor" = 1 ] && printf '\nMonitoring on')
+
+Click: toggle · Right click: next preset
+Middle click: mute · Scroll: gain"
+    else
+        tooltip="EasyEffects is not running
+Gain: ${gain:-?}%
+
+Click: start"
+    fi
+    jq -cn --arg text "$icon" --arg alt "$state" --arg class "$state" --arg tooltip "$tooltip" \
+        '{text: $text, alt: $alt, class: $class, tooltip: $tooltip}'
+}
+
+# ---------------------------------------------------------------------------
+cmd="${1-help}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    toggle|on|off) cmd_set_processing "$cmd" ;;
+    preset) cmd_preset "$@" ;;
+    mute) cmd_mute ;;
+    gain) cmd_gain "$@" ;;
+    monitor) cmd_monitor ;;
+    status) cmd_status "$@" ;;
+    install-presets) cmd_install_presets "$@" ;;
+    help|-h|--help) usage ;;
+    version|-v|--version) echo "hyprmic $VERSION" ;;
+    *) echo "hyprmic: unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+esac

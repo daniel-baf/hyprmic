@@ -1,0 +1,32 @@
+# Maintainer: daniel-baf
+pkgname=hyprmic-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Microphone processing control for Hyprland on top of EasyEffects (CLI, Waybar module, presets)'
+arch=('any')
+url='https://github.com/daniel-baf/hyprmic'
+license=('MIT')
+depends=('bash' 'easyeffects' 'lsp-plugins-lv2' 'calf' 'jq' 'libpulse' 'procps-ng' 'util-linux')
+optdepends=('libnotify: notifications when the state changes'
+            'waybar: status bar module')
+makedepends=('git')
+provides=('hyprmic')
+conflicts=('hyprmic')
+source=("git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd hyprmic
+  printf '%s.r%s.g%s' "$(sed -n 's/^VERSION="\(.*\)"/\1/p' hyprmic)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+check() {
+  cd hyprmic
+  tests/run.sh
+}
+
+package() {
+  cd hyprmic
+  make DESTDIR="$pkgdir" PREFIX=/usr install
+}
